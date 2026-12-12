@@ -34,8 +34,11 @@ class DirectedMessagePassingConfig(BaseModel):
     hidden_size: int = Field(default=300, gt=0)
     message_passing_steps: int = Field(default=3, gt=0)
     dropout: float = Field(default=0.0, ge=0.0, lt=1.0)
-    activation_negative_slope: float = Field(default=0.01, ge=0.0)
-    aggregation: AggregationKind = "mean"
+    #: 0.0 is plain ReLU, which is what Chemprop uses. A positive slope makes it LeakyReLU.
+    activation_negative_slope: float = Field(default=0.0, ge=0.0)
+    #: Chemprop 2.x defaults to "norm" (sum divided by aggregation_norm). "mean" was the v1
+    #: default; quoting it would describe a package nobody installs today.
+    aggregation: AggregationKind = "norm"
     aggregation_norm: float = Field(default=100.0, gt=0.0)
     feed_forward_layers: int = Field(default=2, gt=0)
     feed_forward_hidden_size: int | None = Field(default=None, gt=0)
@@ -80,8 +83,15 @@ class DirectedMessagePassingEncoder(nn.Module):
             edge_inputs = torch.cat(
                 [atom_features[batch.edge_source_atoms], batch.edge_features], dim=1
             )
-            initial_edge_states = self.activation(self.input_projection(edge_inputs))
-            edge_states = initial_edge_states
+            # The residual added at every step is the PRE-activation projection, and the
+            # activation is applied after the sum. Adding the post-activation tensor instead
+            # looks equivalent and is not: it is non-negative and smaller, which damps the
+            # residual. Measured against chemprop 2.3.1 with tied weights, the two conventions
+            # differ by 5.9e-2 in the atom states, and under chemprop's own defaults (norm
+            # aggregation, batch 64) that cost 4.7 pooled seed standard deviations of FreeSolv
+            # RMSE. With this ordering the atom states agree to 6e-8, i.e. float32 epsilon.
+            initial_edge_states = self.input_projection(edge_inputs)
+            edge_states = self.activation(initial_edge_states)
 
             for _ in range(self.config.message_passing_steps - 1):
                 incoming = self._sum_into_atoms(

@@ -45,31 +45,42 @@ labels = torch.tensor([[-0.3], [float("nan")]])  # NaN marks a missing label
 loss = masked_mean_squared_error(predictions, labels)
 ```
 
-`DirectedMessagePassingConfig` defaults to the published settings: hidden size 300, three
-message passing steps, no dropout, a two-layer head, mean aggregation. It forbids unknown
-fields and is frozen, so it can be hashed into a run identity.
+`DirectedMessagePassingConfig` defaults to **Chemprop 2.3.1's** settings: hidden size 300, three
+message passing steps, no dropout, ReLU, a two-layer head, and `norm` aggregation (sum divided
+by 100). It forbids unknown fields and is frozen, so it can be hashed into a run identity.
+
+Beware of quoting Chemprop v1's numbers by habit: v1 defaulted to `mean` aggregation and batch
+size 50, 2.x to `norm` and batch 64. The difference is not cosmetic — on FreeSolv real Chemprop
+scores 2.47 under its own defaults against 2.42 under v1's. Batch size is the caller's business,
+not this config's; Chemprop 2.3.1 uses 64, with Adam and a Noam-like schedule (2 warm-up epochs,
+1e-4 → 1e-3 → 1e-4) and a 50-epoch cap.
 
 Classification heads emit raw values. Apply the sigmoid yourself for stored probabilities, and
 feed the logits to `masked_binary_cross_entropy`, which is the numerically stable form.
 
-## Compiling
+## Do not compile this
 
-The forward pass traces into a **single graph with no graph breaks**, so `torch.compile` pays
-off. Compile with `dynamic=True`:
+`torch.compile` works — the forward pass traces into a single graph with no graph breaks — but
+it **loses** at the sizes this model runs at, so nothing here enables it and nothing recommends
+it.
 
-```python
-compiled = torch.compile(network, dynamic=True)
-```
+Measured on one H200, full fits with a 50-epoch cap:
 
-Molecular batches vary in atom, edge and molecule count, so static shapes would recompile for
-nearly every batch and lose more than compiling gains. With `dynamic=True` one set of kernels
-serves every batch size; `tests/test_compile.py` checks that a second batch size reuses them
-and that compiled output matches eager exactly.
+| dataset | eager | compiled (`dynamic=True`) |
+|---|---|---|
+| freesolv (490 train rows) | 2.0 s | 55.0 s |
+| hiv (31,280 train rows), compiler already warm | 39.1 s | 35.1 s |
 
-Inductor needs a C++20 compiler. On the MPCDF cluster that means `module load gcc/15` and
-`export CXX="$(which g++)"`, as the job scripts already do — the default `g++` on the login
-nodes is 7.5 and fails with `unrecognized command line option '-std=c++20'`. The compile test
-skips where no usable compiler is present.
+The warm-up is the whole story. Inductor has to trace the graph, build guards, generate code
+and then invoke a C++ compiler for every kernel, which costs tens of seconds once. The model
+itself is small — a handful of matmuls on a 300-wide hidden state, plus two `index_add`
+scatters that inductor cannot fuse much — and a whole epoch is under a tenth of a second on the
+median dataset. There is almost no per-call time to win, so the fixed cost never amortises. Only
+at `hiv` scale, and only with the compiler already warm from an earlier fit in the same process,
+does it come out ~10% ahead.
+
+`dynamic=True` would be mandatory if you ever did compile: atom, edge and molecule counts differ
+in nearly every batch, and static shapes would recompile continuously.
 
 ## Missing labels
 
