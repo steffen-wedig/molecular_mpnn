@@ -58,30 +58,6 @@ not this config's; Chemprop 2.3.1 uses 64, with Adam and a Noam-like schedule (2
 Classification heads emit raw values. Apply the sigmoid yourself for stored probabilities, and
 feed the logits to `masked_binary_cross_entropy`, which is the numerically stable form.
 
-## Do not compile this
-
-`torch.compile` works — the forward pass traces into a single graph with no graph breaks — but
-it **loses** at the sizes this model runs at, so nothing here enables it and nothing recommends
-it.
-
-Measured on one H200, full fits with a 50-epoch cap:
-
-| dataset | eager | compiled (`dynamic=True`) |
-|---|---|---|
-| freesolv (490 train rows) | 2.0 s | 55.0 s |
-| hiv (31,280 train rows), compiler already warm | 39.1 s | 35.1 s |
-
-The warm-up is the whole story. Inductor has to trace the graph, build guards, generate code
-and then invoke a C++ compiler for every kernel, which costs tens of seconds once. The model
-itself is small — a handful of matmuls on a 300-wide hidden state, plus two `index_add`
-scatters that inductor cannot fuse much — and a whole epoch is under a tenth of a second on the
-median dataset. There is almost no per-call time to win, so the fixed cost never amortises. Only
-at `hiv` scale, and only with the compiler already warm from an earlier fit in the same process,
-does it come out ~10% ahead.
-
-`dynamic=True` would be mandatory if you ever did compile: atom, edge and molecule counts differ
-in nearly every batch, and static shapes would recompile continuously.
-
 ## Missing labels
 
 A label matrix is `(molecules, targets)` with `NaN` wherever a molecule carries no label for a
