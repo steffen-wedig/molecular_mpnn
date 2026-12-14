@@ -2,9 +2,10 @@
 
 ``tests/data/chemeleon_reference.json`` was written by
 ``scripts/compare_chemeleon_with_chemprop.py`` from chemprop 2.3.1: Chemprop's own atom and bond
-features for a set of molecules, and a sample of its CheMeleon embeddings. The feature tests
-need nothing else. The embedding test needs the 35 MB checkpoint, which is not in the
-repository; point ``MOLECULAR_MPNN_CHEMELEON_CHECKPOINT`` at it to run that test.
+features for a set of molecules, and a sample of its CheMeleon embeddings. The shipped
+checkpoint (``molecular_mpnn/pretrained/chemeleon``) is checked against those embeddings with
+nothing downloaded. Two further tests read the published ``chemeleon_mp.pt`` itself, which is
+not in the repository; point ``MOLECULAR_MPNN_CHEMELEON_CHECKPOINT`` at it to run them.
 """
 
 from __future__ import annotations
@@ -23,18 +24,31 @@ from molecular_mpnn import (
     BOND_FEATURE_LENGTH,
     CHEMELEON_CHECKPOINT_SHA256,
     CHEMELEON_CONFIG,
+    SHIPPED_CHEMELEON_CHECKPOINT_DIRECTORY,
+    CheckpointError,
     ChemeleonCheckpoint,
     ChemeleonCheckpointError,
+    ChempropImportProvenance,
     DirectedMessagePassingConfig,
+    DirectedMessagePassingEncoder,
+    EncoderContents,
     batch_molecular_graphs,
     download_chemeleon_checkpoint,
     load_chemeleon_encoder,
     load_chemeleon_network,
     molecular_graph_from_smiles,
+    read_checkpoint,
+    read_checkpoint_manifest,
     read_chemeleon_checkpoint,
+    read_shipped_chemeleon_weights,
+    write_chemeleon_checkpoint,
 )
 from molecular_mpnn.chemeleon import (
     CHEMELEON_CHECKPOINT_FILE_NAME,
+    CHEMELEON_CHECKPOINT_URL,
+    CHEMELEON_COPYRIGHT_NOTICE,
+    CHEMPROP_BOND_COLUMN_NAMES,
+    LIBRARY_BOND_COLUMN_NAMES,
     chemprop_bond_column_per_library_column,
     file_sha256,
 )
@@ -296,7 +310,9 @@ def test_imported_encoder_reproduces_chemprop_arithmetic_on_chemprop_features(
     tmp_path, reference
 ):
     content = _small_chemprop_content()
-    encoder = load_chemeleon_encoder(_write_checkpoint(tmp_path, content)).double()
+    encoder = load_chemeleon_encoder(
+        checkpoint=_write_checkpoint(tmp_path, content)
+    ).double()
     for molecule in reference.molecules:
         graph = molecular_graph_from_smiles(molecule.smiles)
         batch = batch_molecular_graphs([graph])
@@ -325,7 +341,9 @@ def test_network_takes_the_pretrained_encoder_and_a_fresh_head(tmp_path):
         dropout=0.2,
         feed_forward_hidden_size=16,
     )
-    network = load_chemeleon_network(checkpoint, output_size=3, config=config)
+    network = load_chemeleon_network(
+        output_size=3, config=config, checkpoint=checkpoint
+    )
 
     assert network.config == config
     assert torch.equal(
@@ -358,9 +376,9 @@ def test_config_that_disagrees_with_the_weights_is_refused(tmp_path, overrides):
     settings.update(overrides)
     config = DirectedMessagePassingConfig(**settings)
     with pytest.raises(ChemeleonCheckpointError, match="disagrees"):
-        load_chemeleon_network(checkpoint, output_size=1, config=config)
+        load_chemeleon_network(output_size=1, config=config, checkpoint=checkpoint)
     with pytest.raises(ChemeleonCheckpointError, match="disagrees"):
-        load_chemeleon_encoder(checkpoint, config=config)
+        load_chemeleon_encoder(config=config, checkpoint=checkpoint)
 
 
 @pytest.mark.parametrize(
@@ -505,7 +523,7 @@ def test_published_weights_reproduce_the_chemprop_embeddings(reference):
     assert weights.config == CHEMELEON_CONFIG
     assert weights.sha256 == reference.checkpoint_sha256
 
-    encoder = load_chemeleon_encoder(checkpoint).eval()
+    encoder = load_chemeleon_encoder(checkpoint=checkpoint).eval()
     # The paper's 8.7 million, plus the 2048 zeros of the added "other bond type" column.
     assert sum(parameter.numel() for parameter in encoder.parameters()) == (
         8_714_240 + CHEMELEON_CONFIG.hidden_size
@@ -537,3 +555,244 @@ def test_published_weights_reproduce_the_chemprop_embeddings(reference):
     # Single precision against Chemprop's double precision: rounding only. Leaving the bond
     # columns untranslated moves these embeddings by 0.3 to 1.3.
     assert largest_difference < 5e-6
+
+
+def _double_precision_batch(smiles: list[str]):
+    batch = batch_molecular_graphs([molecular_graph_from_smiles(one) for one in smiles])
+    return type(batch)(
+        atom_features=batch.atom_features.double(),
+        edge_features=batch.edge_features.double(),
+        edge_source_atoms=batch.edge_source_atoms,
+        edge_target_atoms=batch.edge_target_atoms,
+        reverse_edge_index=batch.reverse_edge_index,
+        molecule_index_per_atom=batch.molecule_index_per_atom,
+        molecule_count=batch.molecule_count,
+    )
+
+
+def _largest_difference_from_reference(embeddings: torch.Tensor, reference) -> float:
+    largest_difference = 0.0
+    for molecule, embedding in zip(reference.molecules, embeddings, strict=True):
+        sample = embedding[:: reference.embedding_sample_stride].double()
+        expected = torch.tensor(molecule.embedding_sample, dtype=torch.float64)
+        largest_difference = max(
+            largest_difference, float((sample - expected).abs().max())
+        )
+    return largest_difference
+
+
+def test_bond_column_names_agree_with_the_column_map():
+    column_map = chemprop_bond_column_per_library_column()
+    assert len(LIBRARY_BOND_COLUMN_NAMES) == BOND_FEATURE_LENGTH
+    assert len(CHEMPROP_BOND_COLUMN_NAMES) == CHEMPROP_BOND_FEATURE_LENGTH
+    for library_name, chemprop_column in zip(
+        LIBRARY_BOND_COLUMN_NAMES, column_map, strict=True
+    ):
+        if chemprop_column is None:
+            assert library_name == "other bond type"
+        else:
+            assert library_name == CHEMPROP_BOND_COLUMN_NAMES[chemprop_column]
+
+
+def test_shipped_checkpoint_records_where_it_came_from():
+    manifest = read_checkpoint_manifest(SHIPPED_CHEMELEON_CHECKPOINT_DIRECTORY)
+    assert manifest.contents == EncoderContents()
+    assert manifest.architecture == CHEMELEON_CONFIG
+    assert manifest.features.atom_feature_length == ATOM_FEATURE_LENGTH
+    assert manifest.features.bond_feature_length == BOND_FEATURE_LENGTH
+    assert manifest.weights.sha256 == file_sha256(
+        SHIPPED_CHEMELEON_CHECKPOINT_DIRECTORY / manifest.weights.file_name
+    )
+
+    provenance = manifest.provenance
+    assert isinstance(provenance, ChempropImportProvenance)
+    assert provenance.source_url == CHEMELEON_CHECKPOINT_URL
+    assert provenance.source_sha256 == CHEMELEON_CHECKPOINT_SHA256
+    assert provenance.license == "MIT"
+    assert provenance.copyright_notice == CHEMELEON_COPYRIGHT_NOTICE
+    assert "Burns" in provenance.citation and "10692" in provenance.citation
+    assert provenance.bond_columns_permuted_into_library_order is True
+    assert tuple(provenance.chemprop_bond_column_per_library_column) == (
+        chemprop_bond_column_per_library_column()
+    )
+    assert tuple(provenance.library_bond_column_names) == LIBRARY_BOND_COLUMN_NAMES
+    assert tuple(provenance.chemprop_bond_column_names) == CHEMPROP_BOND_COLUMN_NAMES
+    assert "permuted" in provenance.note
+
+    license_text = (
+        SHIPPED_CHEMELEON_CHECKPOINT_DIRECTORY / provenance.license_file_name
+    ).read_text()
+    assert license_text.startswith("MIT License")
+    assert CHEMELEON_COPYRIGHT_NOTICE in license_text
+
+
+def test_shipped_weights_are_the_published_encoder(reference):
+    weights = read_shipped_chemeleon_weights()
+    assert weights.config == CHEMELEON_CONFIG
+    assert weights.sha256 == CHEMELEON_CHECKPOINT_SHA256 == reference.checkpoint_sha256
+    assert all(
+        tensor.dtype == torch.float32 for tensor in weights.encoder_state.values()
+    )
+    other_bond_type_column = ATOM_FEATURE_LENGTH + LIBRARY_BOND_COLUMN_NAMES.index(
+        "other bond type"
+    )
+    input_projection = weights.encoder_state["input_projection.weight"]
+    assert torch.count_nonzero(input_projection[:, other_bond_type_column]) == 0
+    # The paper's 8.7 million, plus the 2048 zeros of the added "other bond type" column.
+    assert sum(tensor.numel() for tensor in weights.encoder_state.values()) == (
+        8_714_240 + CHEMELEON_CONFIG.hidden_size
+    )
+
+    loaded = read_checkpoint(SHIPPED_CHEMELEON_CHECKPOINT_DIRECTORY)
+    assert isinstance(loaded.module, DirectedMessagePassingEncoder)
+
+
+def test_shipped_checkpoint_reproduces_the_chemprop_embeddings(reference):
+    """No download and no environment variable: the default route to CheMeleon."""
+    smiles = [molecule.smiles for molecule in reference.molecules]
+    encoder = load_chemeleon_encoder().eval()
+
+    with torch.no_grad():
+        embeddings = encoder(
+            batch_molecular_graphs([molecular_graph_from_smiles(one) for one in smiles])
+        )
+    assert embeddings.shape == (len(smiles), CHEMELEON_CONFIG.hidden_size)
+    # Single precision against Chemprop's double precision: rounding only.
+    assert _largest_difference_from_reference(embeddings, reference) < 1e-6
+    for molecule, embedding in zip(reference.molecules, embeddings, strict=True):
+        assert float(embedding.double().mean()) == pytest.approx(
+            molecule.embedding_mean, abs=1e-6
+        )
+        assert float(embedding.double().norm()) == pytest.approx(
+            molecule.embedding_norm, abs=1e-5
+        )
+
+    # The reference holds Chemprop's double precision embeddings. The float32 weights, cast
+    # to double and run in double, reproduce them to the last few bits.
+    with torch.no_grad():
+        double_embeddings = encoder.double()(_double_precision_batch(smiles))
+    assert _largest_difference_from_reference(double_embeddings, reference) < 1e-14
+
+
+def test_shipped_weights_fed_chemprop_column_order_do_not_reproduce_chemprop(reference):
+    """The negative control: the permutation is doing something and is stored applied.
+
+    Undoing it (the shipped input projection put back into Chemprop's column order, which is
+    what the published ``W_i`` padded with a zero column looks like) moves the embedding of
+    every molecule that has a bond by far more than rounding.
+    """
+    weights = read_shipped_chemeleon_weights()
+    shipped_projection = weights.encoder_state["input_projection.weight"]
+    chemprop_order_projection = torch.zeros_like(shipped_projection)
+    chemprop_order_projection[:, :ATOM_FEATURE_LENGTH] = shipped_projection[
+        :, :ATOM_FEATURE_LENGTH
+    ]
+    for library_column, chemprop_column in enumerate(
+        chemprop_bond_column_per_library_column()
+    ):
+        if chemprop_column is not None:
+            chemprop_order_projection[:, ATOM_FEATURE_LENGTH + chemprop_column] = (
+                shipped_projection[:, ATOM_FEATURE_LENGTH + library_column]
+            )
+    assert not torch.equal(chemprop_order_projection, shipped_projection)
+    state = dict(weights.encoder_state)
+    state["input_projection.weight"] = chemprop_order_projection
+    encoder = DirectedMessagePassingEncoder(weights.config)
+    encoder.load_state_dict(state, strict=True)
+    encoder.eval()
+
+    molecules_with_a_bond = 0
+    for molecule in reference.molecules:
+        with torch.no_grad():
+            embedding = encoder(
+                batch_molecular_graphs([molecular_graph_from_smiles(molecule.smiles)])
+            )[0]
+        sample = embedding[:: reference.embedding_sample_stride].double()
+        expected = torch.tensor(molecule.embedding_sample, dtype=torch.float64)
+        difference = float((sample - expected).abs().max())
+        if molecule.bond_feature_columns:
+            molecules_with_a_bond += 1
+            assert difference > 0.05, molecule.smiles
+        else:
+            assert difference < 1e-6, molecule.smiles
+    assert molecules_with_a_bond >= 20
+
+
+def test_shipped_network_has_the_pretrained_encoder_and_a_fresh_trainable_head():
+    config = CHEMELEON_CONFIG.model_copy(update={"feed_forward_hidden_size": 256})
+    network = load_chemeleon_network(output_size=2, config=config)
+    weights = read_shipped_chemeleon_weights()
+    for name, tensor in weights.encoder_state.items():
+        assert torch.equal(network.encoder.state_dict()[name], tensor)
+    assert network.head[1].out_features == 256
+    assert all(parameter.requires_grad for parameter in network.parameters())
+    predictions = network.eval()(
+        batch_molecular_graphs([molecular_graph_from_smiles("CCO")])
+    )
+    assert predictions.shape == (1, 2)
+
+    with pytest.raises(ChemeleonCheckpointError, match="disagrees"):
+        load_chemeleon_network(
+            output_size=1, config=DirectedMessagePassingConfig(hidden_size=2048)
+        )
+
+
+def test_conversion_writes_the_translated_weights_and_their_provenance(tmp_path):
+    source_directory = tmp_path / "source"
+    source_directory.mkdir()
+    content = _small_chemprop_content()
+    source = _write_checkpoint(source_directory, content)
+    translated = read_chemeleon_checkpoint(source)
+
+    written = write_chemeleon_checkpoint(source, tmp_path / "converted")
+    loaded = read_checkpoint(written.directory)
+
+    assert isinstance(loaded.module, DirectedMessagePassingEncoder)
+    assert loaded.manifest == written.manifest
+    assert loaded.manifest.architecture == translated.config
+    provenance = loaded.manifest.provenance
+    assert isinstance(provenance, ChempropImportProvenance)
+    assert provenance.source_sha256 == file_sha256(source.path)
+    for name, tensor in translated.encoder_state.items():
+        assert torch.equal(loaded.module.state_dict()[name], tensor)
+
+    # Converting twice gives the same bytes, so the shipped file can be regenerated and compared.
+    again = write_chemeleon_checkpoint(source, tmp_path / "converted_again")
+    assert again.manifest.weights.sha256 == written.manifest.weights.sha256
+
+
+def test_shipped_directory_holding_another_model_is_refused(tmp_path, monkeypatch):
+    source_directory = tmp_path / "source"
+    source_directory.mkdir()
+    source = _write_checkpoint(source_directory, _small_chemprop_content())
+    write_chemeleon_checkpoint(source, tmp_path / "shipped")
+    monkeypatch.setattr(
+        "molecular_mpnn.chemeleon.SHIPPED_CHEMELEON_CHECKPOINT_DIRECTORY",
+        tmp_path / "shipped",
+    )
+    with pytest.raises(ChemeleonCheckpointError, match="not the shipped CheMeleon"):
+        load_chemeleon_encoder()
+
+    monkeypatch.setattr(
+        "molecular_mpnn.chemeleon.SHIPPED_CHEMELEON_CHECKPOINT_DIRECTORY",
+        tmp_path / "absent",
+    )
+    with pytest.raises(CheckpointError, match="no checkpoint manifest"):
+        load_chemeleon_encoder()
+
+
+@pytest.mark.skipif(
+    CHECKPOINT_ENVIRONMENT_VARIABLE not in os.environ,
+    reason=f"set {CHECKPOINT_ENVIRONMENT_VARIABLE} to the downloaded chemeleon_mp.pt",
+)
+def test_shipped_checkpoint_is_the_conversion_of_the_published_file(tmp_path):
+    checkpoint = ChemeleonCheckpoint(
+        path=Path(os.environ[CHECKPOINT_ENVIRONMENT_VARIABLE])
+    )
+    written = write_chemeleon_checkpoint(checkpoint, tmp_path / "converted")
+    shipped = read_checkpoint_manifest(SHIPPED_CHEMELEON_CHECKPOINT_DIRECTORY)
+    assert written.manifest == shipped
+    assert (
+        written.config_path.read_text()
+        == (SHIPPED_CHEMELEON_CHECKPOINT_DIRECTORY / "config.yaml").read_text()
+    )

@@ -231,7 +231,7 @@ def compare(
         with torch.no_grad():
             return chemprop_model.to(dtype).fingerprint(graph_batch)
 
-    library_encoder = load_chemeleon_encoder(checkpoint).eval()
+    library_encoder = load_chemeleon_encoder(checkpoint=checkpoint).eval()
     untranslated_encoder = _encoder_without_column_translation(checkpoint)
     bond_columns = chemprop_bond_column_per_library_column()
     other_bond_type_column = bond_columns.index(None)

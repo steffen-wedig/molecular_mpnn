@@ -1,0 +1,84 @@
+format_version: 1
+contents:
+  kind: encoder
+architecture:
+  hidden_size: 2048
+  message_passing_steps: 6
+  dropout: 0.0
+  activation_negative_slope: 0.0
+  aggregation: mean
+  aggregation_norm: 100.0
+  feed_forward_layers: 2
+  feed_forward_hidden_size: null
+  bias: false
+features:
+  atom_feature_length: 72
+  bond_feature_length: 15
+weights:
+  file_name: weights.safetensors
+  sha256: 625f46dab87478af6cb157740f07bad5af8ffdc24459f4a1735d9c92b57f99ad
+provenance:
+  kind: chemprop_import
+  name: CheMeleon
+  source_url: https://zenodo.org/records/15460715/files/chemeleon_mp.pt
+  source_file_name: chemeleon_mp.pt
+  source_sha256: c376624d3407204e780a0ed13a9ac097cc9bb1c13ef89cdbc633c1715c183651
+  license: MIT
+  copyright_notice: Copyright (c) 2025 Jackson Burns
+  license_file_name: LICENSE
+  citation: 'Burns et al., J. Chem. Inf. Model. 2026, 66, 10692-10701 (preprint https://doi.org/10.48550/arXiv.2506.15792).
+    Weights: Zenodo record 15460715, https://doi.org/10.5281/zenodo.15460715.'
+  bond_columns_permuted_into_library_order: true
+  chemprop_bond_column_per_library_column:
+  - 0
+  - 1
+  - 2
+  - 3
+  - 4
+  - null
+  - 7
+  - 8
+  - 9
+  - 10
+  - 11
+  - 12
+  - 13
+  - 5
+  - 6
+  library_bond_column_names:
+  - no bond
+  - single
+  - double
+  - triple
+  - aromatic
+  - other bond type
+  - stereo none
+  - stereo any
+  - stereo Z
+  - stereo E
+  - stereo cis
+  - stereo trans
+  - other stereo
+  - conjugated
+  - in ring
+  chemprop_bond_column_names:
+  - no bond
+  - single
+  - double
+  - triple
+  - aromatic
+  - conjugated
+  - in ring
+  - stereo none
+  - stereo any
+  - stereo Z
+  - stereo E
+  - stereo cis
+  - stereo trans
+  - other stereo
+  note: These are not Chemprop's tensors unchanged. input_projection.weight is Chemprop's W_i with its
+    14 bond columns permuted into this library's 15-column order (chemprop_bond_column_per_library_column)
+    and a zero column inserted for 'other bond type', which Chemprop does not have. The 72 atom columns,
+    message_projection (W_h) and output_projection (W_o) are copied as they are. Fed this library's features
+    the encoder reproduces Chemprop's CheMeleon embeddings; fed Chemprop's features it does not. Aggregation
+    is not stored in the source file; it is the mean, as in the paper and the reference code.

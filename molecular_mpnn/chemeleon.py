@@ -21,11 +21,20 @@ column for the "other bond type" slot. The zero column is exact, not an approxim
 encodes a bond type outside its list as no bond type bit at all, so that slot contributes
 nothing there either. The atom columns are identical in both featurisers and are copied as they
 are. Aggregation is not stored in the file; the paper and the reference code both use the mean.
+
+The translated weights ship with this library, as a checkpoint in the library's own format
+(:mod:`molecular_mpnn.persistence`) under ``molecular_mpnn/pretrained/chemeleon``:
+``weights.safetensors``, ``config.yaml`` and the licence of the published weights. That
+checkpoint is what :func:`load_chemeleon_encoder` and :func:`load_chemeleon_network` read by
+default, so neither needs a download or a network connection. Its input projection is already
+in this library's bond column order; it is not Chemprop's ``W_i`` and must not be fed
+Chemprop's features. Reading the published ``chemeleon_mp.pt`` itself
+(:func:`read_chemeleon_checkpoint`) remains, as the route by which the shipped checkpoint was
+made (:func:`write_chemeleon_checkpoint`) and can be made again.
 """
 
 from __future__ import annotations
 
-import hashlib
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -46,6 +55,15 @@ from molecular_mpnn.model import (
     DirectedMessagePassingEncoder,
     DirectedMessagePassingNetwork,
 )
+from molecular_mpnn.persistence import (
+    CheckpointError,
+    ChempropImportProvenance,
+    EncoderContents,
+    WrittenCheckpoint,
+    file_sha256,
+    read_checkpoint_weights,
+    write_checkpoint,
+)
 
 CHEMELEON_CHECKPOINT_FILE_NAME = "chemeleon_mp.pt"
 #: Version 2 of the Zenodo record (concept accession 10.5281/zenodo.15426600), the file that
@@ -53,6 +71,55 @@ CHEMELEON_CHECKPOINT_FILE_NAME = "chemeleon_mp.pt"
 CHEMELEON_CHECKPOINT_URL = "https://zenodo.org/records/15460715/files/chemeleon_mp.pt"
 CHEMELEON_CHECKPOINT_SHA256 = (
     "c376624d3407204e780a0ed13a9ac097cc9bb1c13ef89cdbc633c1715c183651"
+)
+
+#: The translated weights as they ship with the library: ``weights.safetensors``,
+#: ``config.yaml`` and ``LICENSE``.
+SHIPPED_CHEMELEON_CHECKPOINT_DIRECTORY = (
+    Path(__file__).resolve().parent / "pretrained" / "chemeleon"
+)
+CHEMELEON_LICENSE_FILE_NAME = "LICENSE"
+CHEMELEON_LICENSE = "MIT"
+CHEMELEON_COPYRIGHT_NOTICE = "Copyright (c) 2025 Jackson Burns"
+CHEMELEON_CITATION = (
+    "Burns et al., J. Chem. Inf. Model. 2026, 66, 10692-10701 "
+    "(preprint https://doi.org/10.48550/arXiv.2506.15792). "
+    "Weights: Zenodo record 15460715, https://doi.org/10.5281/zenodo.15460715."
+)
+
+#: The bond columns of the two featurisers, in order. Chemprop has no "other bond type" slot.
+LIBRARY_BOND_COLUMN_NAMES: tuple[str, ...] = (
+    "no bond",
+    "single",
+    "double",
+    "triple",
+    "aromatic",
+    "other bond type",
+    "stereo none",
+    "stereo any",
+    "stereo Z",
+    "stereo E",
+    "stereo cis",
+    "stereo trans",
+    "other stereo",
+    "conjugated",
+    "in ring",
+)
+CHEMPROP_BOND_COLUMN_NAMES: tuple[str, ...] = (
+    "no bond",
+    "single",
+    "double",
+    "triple",
+    "aromatic",
+    "conjugated",
+    "in ring",
+    "stereo none",
+    "stereo any",
+    "stereo Z",
+    "stereo E",
+    "stereo cis",
+    "stereo trans",
+    "other stereo",
 )
 
 #: The settings that reproduce the published encoder: 2048 wide, six message passing
@@ -87,7 +154,7 @@ _CHEMPROP_STATE_NAME_PER_LIBRARY_STATE_NAME: dict[str, str] = {
 }
 
 
-class ChemeleonCheckpointError(ValueError):
+class ChemeleonCheckpointError(CheckpointError):
     """The checkpoint is missing, corrupted, or not the architecture this library implements."""
 
 
@@ -123,7 +190,11 @@ class ChempropMessagePassingHyperparameters(BaseModel):
 
 @dataclass(frozen=True)
 class ImportedEncoderWeights:
-    """Pretrained weights in this library's own layout, ready for ``load_state_dict``."""
+    """Pretrained weights in this library's own layout, ready for ``load_state_dict``.
+
+    ``sha256`` is the digest of the published ``chemeleon_mp.pt`` the weights were translated
+    from, whether they were read from that file or from the shipped checkpoint.
+    """
 
     config: DirectedMessagePassingConfig
     encoder_state: dict[str, torch.Tensor]
@@ -162,19 +233,6 @@ def chemprop_bond_column_per_library_column() -> tuple[int | None, ...]:
             f"{BOND_FEATURE_LENGTH}; the featuriser changed and this map has to follow it"
         )
     return columns
-
-
-def file_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    try:
-        with path.open("rb") as handle:
-            for block in iter(lambda: handle.read(1 << 20), b""):
-                digest.update(block)
-    except OSError as error:
-        raise ChemeleonCheckpointError(
-            f"cannot read the checkpoint at {path}: {error}"
-        ) from error
-    return digest.hexdigest()
 
 
 def download_chemeleon_checkpoint(
@@ -254,33 +312,131 @@ def read_chemeleon_checkpoint(
     )
 
 
+def read_shipped_chemeleon_weights() -> ImportedEncoderWeights:
+    """The translated weights that ship with the library, verified against their manifest.
+
+    Nothing is downloaded. The manifest has to describe the published encoder and name the
+    published file as its source, so a checkpoint of some other model placed in the shipped
+    directory is refused instead of being passed off as CheMeleon.
+
+    Raises:
+        CheckpointError: if the shipped files are missing, altered, or not CheMeleon.
+    """
+    weights = read_checkpoint_weights(SHIPPED_CHEMELEON_CHECKPOINT_DIRECTORY)
+    manifest = weights.manifest
+    provenance = manifest.provenance
+    problems: list[str] = []
+    if not isinstance(manifest.contents, EncoderContents):
+        problems.append(f"it holds a {manifest.contents.kind}, not an encoder")
+    if manifest.architecture != CHEMELEON_CONFIG:
+        problems.append("its architecture is not the published one")
+    if not isinstance(provenance, ChempropImportProvenance):
+        problems.append("it does not record an import from Chemprop")
+    else:
+        if provenance.source_sha256 != CHEMELEON_CHECKPOINT_SHA256:
+            problems.append(
+                f"its source digest is {provenance.source_sha256}, the published file has "
+                f"{CHEMELEON_CHECKPOINT_SHA256}"
+            )
+        if tuple(provenance.chemprop_bond_column_per_library_column) != (
+            chemprop_bond_column_per_library_column()
+        ):
+            problems.append(
+                "its bond column map is not the one this featuriser needs; the featuriser "
+                "changed and the checkpoint has to be converted again"
+            )
+    if problems or not isinstance(provenance, ChempropImportProvenance):
+        raise ChemeleonCheckpointError(
+            f"the checkpoint in {SHIPPED_CHEMELEON_CHECKPOINT_DIRECTORY} is not the shipped "
+            "CheMeleon encoder: " + "; ".join(problems)
+        )
+    return ImportedEncoderWeights(
+        config=manifest.architecture,
+        encoder_state=weights.state,
+        sha256=provenance.source_sha256,
+    )
+
+
+def write_chemeleon_checkpoint(
+    checkpoint: ChemeleonCheckpoint, directory: Path
+) -> WrittenCheckpoint:
+    """Translate the published ``chemeleon_mp.pt`` and write it in the library's own format.
+
+    This is how the shipped checkpoint was made (``scripts/convert_chemeleon_checkpoint.py``).
+    The manifest records the source file, its licence, and that the input projection has been
+    permuted into this library's bond column order.
+
+    Raises:
+        ChemeleonCheckpointError: as :func:`read_chemeleon_checkpoint`.
+        CheckpointError: if the files cannot be written.
+    """
+    weights = read_chemeleon_checkpoint(checkpoint)
+    encoder = DirectedMessagePassingEncoder(weights.config)
+    encoder.load_state_dict(weights.encoder_state, strict=True)
+    provenance = ChempropImportProvenance(
+        name="CheMeleon",
+        source_url=CHEMELEON_CHECKPOINT_URL,
+        source_file_name=CHEMELEON_CHECKPOINT_FILE_NAME,
+        source_sha256=weights.sha256,
+        license=CHEMELEON_LICENSE,
+        copyright_notice=CHEMELEON_COPYRIGHT_NOTICE,
+        license_file_name=CHEMELEON_LICENSE_FILE_NAME,
+        citation=CHEMELEON_CITATION,
+        chemprop_bond_column_per_library_column=list(
+            chemprop_bond_column_per_library_column()
+        ),
+        library_bond_column_names=list(LIBRARY_BOND_COLUMN_NAMES),
+        chemprop_bond_column_names=list(CHEMPROP_BOND_COLUMN_NAMES),
+        note=(
+            "These are not Chemprop's tensors unchanged. input_projection.weight is "
+            "Chemprop's W_i with its 14 bond columns permuted into this library's 15-column "
+            "order (chemprop_bond_column_per_library_column) and a zero column inserted for "
+            "'other bond type', which Chemprop does not have. The 72 atom columns, "
+            "message_projection (W_h) and output_projection (W_o) are copied as they are. "
+            "Fed this library's features the encoder reproduces Chemprop's CheMeleon "
+            "embeddings; fed Chemprop's features it does not. Aggregation is not stored in "
+            "the source file; it is the mean, as in the paper and the reference code."
+        ),
+    )
+    return write_checkpoint(encoder, directory, provenance=provenance)
+
+
 def load_chemeleon_encoder(
-    checkpoint: ChemeleonCheckpoint,
     *,
     config: DirectedMessagePassingConfig | None = None,
+    checkpoint: ChemeleonCheckpoint | None = None,
 ) -> DirectedMessagePassingEncoder:
     """An encoder carrying the pretrained weights: molecules in, 2048-wide embeddings out.
 
-    ``config`` may change the dropout; every field the weights fix has to agree with them.
+    The weights are the ones shipped with the library unless ``checkpoint`` names a published
+    ``chemeleon_mp.pt`` to translate instead. ``config`` may change the dropout; every field
+    the weights fix has to agree with them.
+
+    Raises:
+        CheckpointError: if the weights cannot be read or ``config`` disagrees with them.
     """
-    weights = read_chemeleon_checkpoint(checkpoint)
+    weights = _chemeleon_weights(checkpoint)
     encoder = DirectedMessagePassingEncoder(_checked_config(config, weights))
     encoder.load_state_dict(weights.encoder_state, strict=True)
     return encoder
 
 
 def load_chemeleon_network(
-    checkpoint: ChemeleonCheckpoint,
     output_size: int,
     *,
     config: DirectedMessagePassingConfig | None = None,
+    checkpoint: ChemeleonCheckpoint | None = None,
 ) -> DirectedMessagePassingNetwork:
     """A network for fine-tuning: the pretrained encoder under a freshly initialised head.
 
-    ``config`` may change the dropout and the head; every encoder field the weights fix has to
-    agree with them.
+    The weights are the ones shipped with the library unless ``checkpoint`` names a published
+    ``chemeleon_mp.pt`` to translate instead. ``config`` may change the dropout and the head;
+    every encoder field the weights fix has to agree with them. Every parameter is trainable.
+
+    Raises:
+        CheckpointError: if the weights cannot be read or ``config`` disagrees with them.
     """
-    weights = read_chemeleon_checkpoint(checkpoint)
+    weights = _chemeleon_weights(checkpoint)
     network = DirectedMessagePassingNetwork(
         _checked_config(config, weights), output_size
     )
@@ -288,10 +444,21 @@ def load_chemeleon_network(
     return network
 
 
+def _chemeleon_weights(
+    checkpoint: ChemeleonCheckpoint | None,
+) -> ImportedEncoderWeights:
+    if checkpoint is None:
+        return read_shipped_chemeleon_weights()
+    return read_chemeleon_checkpoint(checkpoint)
+
+
 def _verify_digest(checkpoint: ChemeleonCheckpoint) -> str:
     if not checkpoint.path.is_file():
         raise ChemeleonCheckpointError(f"no checkpoint file at {checkpoint.path}")
-    digest = file_sha256(checkpoint.path)
+    try:
+        digest = file_sha256(checkpoint.path)
+    except CheckpointError as error:
+        raise ChemeleonCheckpointError(str(error)) from error
     if checkpoint.sha256 is not None and digest != checkpoint.sha256.lower():
         raise ChemeleonCheckpointError(
             f"{checkpoint.path} has SHA-256 {digest}, expected {checkpoint.sha256}; "

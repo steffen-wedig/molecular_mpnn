@@ -8,3 +8,5 @@ build/
 *.egg-info/
 .coverage
 htmlcov/
+# A library: its consumers resolve and lock their own environment.
+uv.lock
